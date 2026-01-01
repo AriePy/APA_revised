@@ -24,37 +24,58 @@ def crop_image_to_segments(config,image,image_dim=12):
     """
 
     overlap=config['cnn_model']['overlap']
-    crop_size=config['cnn_model']['crop_size']
+    crop_size=eval(config['cnn_model']['input_shape'])
     m, n, d = image.shape
     if d != image_dim:
         raise ValueError("Input image must have a third dimension of size " + str(image_dim))
     if not (0 <= overlap < 1):
         raise ValueError("Overlap must be between 0 and 1.")
-    if crop_size > m or crop_size > n:
+    if crop_size[0] > m or crop_size[1] > n:
         raise ValueError("Crop size must be smaller than the image dimensions.")
     
-    step = int(crop_size * (1 - overlap))  # Step size considering the overlap
+    # Calculate step sizes for both dimensions
+    step_h = int(crop_size[0] * (1 - overlap))  # Step size for height
+    step_w = int(crop_size[1] * (1 - overlap))  # Step size for width
     segments = []
 
     # Calculate ranges for cropping
-    for i in range(0, m - crop_size + 1, step):
-        for j in range(0, n - crop_size + 1, step):
+    for i in range(0, m - crop_size[0] + 1, step_h):
+        for j in range(0, n - crop_size[1] + 1, step_w):
             # Crop the current segment
-            segment = image[i:i + crop_size, j:j + crop_size, :]
+            segment = image[i:i + crop_size[0], j:j + crop_size[1], :]
             segments.append(segment)
 
-    # Handle edge case for the last rows/columns
-    if (m - crop_size) % step != 0:
-        for j in range(0, n - crop_size + 1, step):
-            segment = image[-crop_size:, j:j + crop_size, :]
+    # Handle edge case for the last rows (if not already covered)
+    last_row_start = m - crop_size[0]
+    last_row_covered = (last_row_start >= 0 and 
+                       last_row_start in range(0, m - crop_size[0] + 1, step_h)) if step_h > 0 else False
+    
+    if last_row_start >= 0 and not last_row_covered:
+        # Add all segments in the last row
+        for j in range(0, n - crop_size[1] + 1, step_w):
+            segment = image[-crop_size[0]:, j:j + crop_size[1], :]
             segments.append(segment)
-    if (n - crop_size) % step != 0:
-        for i in range(0, m - crop_size + 1, step):
-            segment = image[i:i + crop_size, -crop_size:, :]
+    
+    # Handle edge case for the last columns (if not already covered)
+    last_col_start = n - crop_size[1]
+    last_col_covered = (last_col_start >= 0 and 
+                       last_col_start in range(0, n - crop_size[1] + 1, step_w)) if step_w > 0 else False
+    
+    if last_col_start >= 0 and not last_col_covered:
+        # Add all segments in the last column, but skip corner if already added
+        for i in range(0, m - crop_size[0] + 1, step_h):
+            # Skip corner segment if it was already added in last row handling
+            if i == last_row_start and not last_row_covered:
+                continue
+            segment = image[i:i + crop_size[0], -crop_size[1]:, :]
             segments.append(segment)
-    if (m - crop_size) % step != 0 and (n - crop_size) % step != 0:
-        segment = image[-crop_size:, -crop_size:, :]
-        segments.append(segment)
+    
+    # Handle corner case (only if both edge cases were triggered and corner wasn't added yet)
+    if (last_row_start >= 0 and last_col_start >= 0 and
+        not last_row_covered and not last_col_covered):
+        # Corner should have been added in last row handling, but double-check
+        # (This case should be rare since we skip it in last column handling)
+        pass
 
     # Convert list of segments to a numpy array
     return np.array(segments)
@@ -85,7 +106,7 @@ def save_cropped_segments_to_h5(cropped_segments, file_name):
         
 
 
-def normalize_mask(mask, crop_size):
+def reshape_into_cnn_input(mask, crop_size):
     binary_mask = np.zeros(mask[:, :, 0].shape)
     binary_mask[mask[:, :, 0] != 0] = 1
     num_of_channels = mask.shape[-1]

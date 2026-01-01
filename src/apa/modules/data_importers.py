@@ -901,6 +901,42 @@ class RoadDataImporter(BaseModule, DataInterface):
         super().__init__("road_importer", config)
         self.required_config_keys = []  # Config can come from full config structure
     
+    def _extract_georeferencing_config(self, config_dict: Dict[str, Any]) -> Dict[str, Any]:
+        """Extract georeferencing configuration from different config layouts."""
+        if not isinstance(config_dict, dict):
+            raise DataError("RoadDataImporter requires configuration dictionary input.")
+        
+        if 'preprocessing' not in config_dict or 'georeferencing' not in config_dict['preprocessing']:
+            raise DataError("Configuration must include 'preprocessing.georeferencing' section.")
+        
+        georef_config = config_dict['preprocessing']['georeferencing']
+        if not isinstance(georef_config, dict):
+            raise DataError("'preprocessing.georeferencing' must be a dictionary.")
+        
+        return georef_config
+    
+    def _resolve_latlon_cache_dir(self, full_config: Dict[str, Any], enum_data_source: int,
+                                  repo_root: str) -> str:
+        """Resolve the cache directory used to persist latitude/longitude grids."""
+        georef_config = self._extract_georeferencing_config(full_config)
+        cache_template = georef_config.get('latlon_cache_dir') if isinstance(georef_config, dict) else None
+        dataset_enum = Dataset(enum_data_source) if isinstance(enum_data_source, int) else enum_data_source
+        cache_dir = f'data/CacheLatLon_{enum_data_source}'
+        if not os.path.isabs(cache_dir):
+            cache_dir = os.path.join(repo_root, cache_dir)
+        return cache_dir
+    
+    def _cache_latlon_grids(self, cache_dir: str, lat_mat: np.ndarray, lon_mat: np.ndarray) -> None:
+        """Persist latitude and longitude grids to disk for later reuse."""
+        os.makedirs(cache_dir, exist_ok=True)
+        lat_path = os.path.join(cache_dir, 'lat_mat.npy')
+        lon_path = os.path.join(cache_dir, 'lon_mat.npy')
+        try:
+            np.save(lat_path, lat_mat)
+            np.save(lon_path, lon_mat)
+        except Exception as exc:
+            raise DataError(f"Failed to cache lat/lon matrices under '{cache_dir}': {exc}")
+    
     def load_data(self, config: Optional[Dict[str, Any]] = None, 
                   hyperspectral_data: Optional[DataContainer] = None,
                   repo_root: Optional[str] = None) -> DataContainer:
@@ -959,6 +995,9 @@ class RoadDataImporter(BaseModule, DataInterface):
             
             # Construct full path
             npz_filename = os.path.join(repo_root, npz_filename)
+
+            # Resolve cache directory for lat/lon grids
+            cache_dir = self._resolve_latlon_cache_dir(full_config, enum_data_source, repo_root)
             
             # Get hyperspectral data if not provided
             if hyperspectral_data is None:
@@ -988,6 +1027,9 @@ class RoadDataImporter(BaseModule, DataInterface):
             height, width = lon_mat.shape[:2]
             crop_rect = (0, 0, width, height)
             
+            # Cache lat/lon grids for later reuse (e.g., mask interpolation)
+            self._cache_latlon_grids(cache_dir, lat_mat, lon_mat)
+            
             # Prepare data dictionary for get_mask_from_roads_gdf
             mask_data = {
                 "roi": roi,
@@ -1004,6 +1046,7 @@ class RoadDataImporter(BaseModule, DataInterface):
                 'roi': roi,
                 'crop_rect': crop_rect,
                 'data_type': 'road_mask',
+                'latlon_cache_dir': cache_dir,
             }
             
             return DataContainer(

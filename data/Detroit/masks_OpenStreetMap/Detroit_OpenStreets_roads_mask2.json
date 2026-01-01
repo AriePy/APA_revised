@@ -1,1 +1,11 @@
-{"description": "Sparse matrix of roads in _", "author": "apa", "version": 1.0, "roi": [-83.098832, -83.015603, 42.33185, 42.39165]}
+{
+    "description": "Sparse matrix of roads in _",
+    "author": "apa",
+    "version": 1.0,
+    "roi": [
+        -83.098832,
+        -83.015603,
+        42.33185,
+        42.39165
+    ]
+}

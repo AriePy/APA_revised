@@ -27,6 +27,24 @@ config:
        "data/Detroit/masks_OpenStreetMap/Detroit_OpenStreets_roads_mask.npz"
       dijkstra_map_mask_path:                       # Relative path for merged segments ID roads mask
        "data/Detroit/masks_OpenStreetMap/Detroit_dijkstra_roads_mask.npz"
+      latlon_cache_dir: "data/CacheLatLon_{enum}"
+      reference_masks:
+        venus_IL:
+          mask_path: "data/Detroit/masks_OpenStreetMap/Detroit_OpenStreets_roads_mask.npz"
+          metadata_path: "data/Detroit/masks_OpenStreetMap/Detroit_OpenStreets_roads_mask.json"
+          cache_dir: "data/CacheLatLon_{enum}"
+        venus_Detroit:
+          mask_path: "data/Detroit/masks_OpenStreetMap/Detroit_OpenStreets_roads_mask.npz"
+          metadata_path: "data/Detroit/masks_OpenStreetMap/Detroit_OpenStreets_roads_mask.json"
+          cache_dir: "data/CacheLatLon_{enum}"
+        airbus_HSP_Detroit:
+          mask_path: "data/Detroit/masks_OpenStreetMap/Detroit_OpenStreets_roads_mask2.npz"
+          metadata_path: "data/Detroit/masks_OpenStreetMap/Detroit_OpenStreets_roads_mask2.json"
+          cache_dir: "data/CacheLatLon_{enum}"
+        airbus_Pan_Detroit:
+          mask_path: "data/Detroit/masks_OpenStreetMap/Detroit_OpenStreets_roads_mask2.npz"
+          metadata_path: "data/Detroit/masks_OpenStreetMap/Detroit_OpenStreets_roads_mask2.json"
+          cache_dir: "data/CacheLatLon_{enum}"
   
   augmentations:                                  # Augmentations to apply
     rotation: true                                # Enable random rotations

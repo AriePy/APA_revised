@@ -6,6 +6,7 @@ PCI segmentation, and data preprocessing.
 """
 
 from typing import Any, Dict, Optional, Tuple
+from networkx.algorithms.link_prediction import cn_soundarajan_hopcroft
 import numpy as np
 import os
 import sys
@@ -13,6 +14,7 @@ import h5py
 import pickle
 from pathlib import Path
 from scipy.interpolate import griddata
+from scipy.sparse import load_npz
 
 from apa.common import (
     BaseDataProcessor,
@@ -217,6 +219,156 @@ class ROIProcessor(BaseDataProcessor):
         """
         super().__init__("roi_processor", config)
         self.supported_data_types = ['hyperspectral', 'ground_truth_pci']
+        repo_root_cfg = (self.config.get('repo_root')
+                         if isinstance(self.config, dict) else None)
+        if repo_root_cfg is None and isinstance(self.config, dict):
+            repo_root_cfg = (self.config.get('config', {})
+                             .get('repo_root') if isinstance(self.config.get('config'), dict) else None)
+        self._repo_root = os.path.abspath(repo_root_cfg) if repo_root_cfg else str(_project_root)
+    
+    def _resolve_repo_path(self, path: Optional[str]) -> Optional[str]:
+        """Resolve relative paths against the repository root."""
+        if not path:
+            return None
+        if os.path.isabs(path):
+            return path
+        return os.path.normpath(os.path.join(self._repo_root, path))
+    
+    def _extract_georef_config(self) -> Dict[str, Any]:
+        """Return the georeferencing configuration section if available."""
+        candidates = []
+        if isinstance(self.config, dict):
+            candidates.append(self.config.get('georeferencing'))
+            preprocessing = self.config.get('preprocessing')
+            if isinstance(preprocessing, dict):
+                candidates.append(preprocessing.get('georeferencing'))
+            if 'config' in self.config and isinstance(self.config['config'], dict):
+                cfg = self.config['config']
+                candidates.append(cfg.get('georeferencing'))
+                preprocessing = cfg.get('preprocessing')
+                if isinstance(preprocessing, dict):
+                    candidates.append(preprocessing.get('georeferencing'))
+        for candidate in candidates:
+            if isinstance(candidate, dict):
+                return candidate
+        return {}
+    
+    def _get_reference_mask_settings(self, dataset: Dataset) -> Dict[str, Any]:
+        """Resolve reference mask settings for the requested dataset."""
+        georef_config = self._extract_georef_config()
+        if not georef_config or 'reference_masks' not in georef_config:
+            raise DataError("ROIProcessor configuration missing 'reference_masks' under georeferencing.")
+        
+        reference_cfg = georef_config['reference_masks']
+        dataset_key = dataset.name if dataset.name in reference_cfg else str(dataset.value)
+        if dataset_key not in reference_cfg:
+            raise DataError(f"reference_masks is missing configuration for dataset '{dataset.name}'.")
+        
+        dataset_cfg = dict(reference_cfg[dataset_key])
+        for required_key in ('mask_path', 'cache_dir'):
+            if required_key not in dataset_cfg:
+                raise DataError(
+                    f"reference_masks['{dataset_key}'] missing required key '{required_key}'."
+                )
+        
+        dataset_cfg['cache_dir'] = self._resolve_repo_path(dataset_cfg['cache_dir'])
+        dataset_cfg['mask_path'] = self._resolve_repo_path(dataset_cfg['mask_path'])
+        if 'metadata_path' in dataset_cfg:
+            dataset_cfg['metadata_path'] = self._resolve_repo_path(dataset_cfg['metadata_path'])
+        
+        return dataset_cfg
+    
+    def _interpolate_reference_mask(
+        self,
+        dataset: Dataset,
+        target_lon: np.ndarray,
+        target_lat: np.ndarray,
+    ) -> Optional[np.ndarray]:
+        """
+        Interpolate a cached reference road mask to the requested coordinate grid.
+        
+        First checks for dataset-specific mask at:
+        data/Detroit/masks_OpenStreetMap/Detroit_OpenStreets_roads_mask{enum}.npz
+        If not found, falls back to reference mask from config.
+        """
+        # First, try dataset-specific mask path
+        dataset_specific_mask = self._resolve_repo_path(
+            f'data/Detroit/masks_OpenStreetMap/Detroit_OpenStreets_roads_mask{dataset.value}.npz'
+        )
+        dataset_specific_cache = self._resolve_repo_path(f'data/CacheLatLon_{dataset.value}')
+        
+        # Use dataset-specific mask if it exists, otherwise use reference mask from config
+        if dataset_specific_mask and os.path.exists(dataset_specific_mask):
+            mask_path = dataset_specific_mask
+            cache_dir = dataset_specific_cache
+        else:
+            # Fall back to reference mask settings from config
+            try:
+                settings = self._get_reference_mask_settings(dataset)
+                mask_path = settings.get('mask_path')
+                cache_dir = settings.get('cache_dir')
+            except DataError:
+                # If reference mask config is missing, return None
+                return None
+            
+            if not mask_path or not cache_dir:
+                return None
+            
+            if mask_path.endswith('.json'):
+                candidate_npz = mask_path[:-5] + '.npz'
+                if os.path.exists(candidate_npz):
+                    mask_path = candidate_npz
+        
+        if not mask_path.endswith('.npz') or not os.path.exists(mask_path):
+            return None
+        
+        lat_path = os.path.join(cache_dir, 'lat_mat.npy')
+        lon_path = os.path.join(cache_dir, 'lon_mat.npy')
+        if not (os.path.exists(lat_path) and os.path.exists(lon_path)):
+            return None
+        
+        try:
+            source_mask = load_npz(mask_path).toarray().astype(float)
+        except Exception as exc:
+            print(f"Failed to load reference mask from '{mask_path}': {exc}")
+            return None
+        
+        try:
+            source_lat = np.load(lat_path)
+            source_lon = np.load(lon_path)
+        except Exception as exc:
+            print(f"Failed to load cached lat/lon grids from '{cache_dir}': {exc}")
+            return None
+        
+        min_rows = min(source_mask.shape[0], source_lat.shape[0], source_lon.shape[0])
+        min_cols = min(source_mask.shape[1], source_lat.shape[1], source_lon.shape[1])
+        if (source_mask.shape[0] != min_rows or source_mask.shape[1] != min_cols or
+                source_lat.shape[0] != min_rows or source_lat.shape[1] != min_cols or
+                source_lon.shape[0] != min_rows or source_lon.shape[1] != min_cols):
+            source_mask = source_mask[:min_rows, :min_cols]
+            source_lat = source_lat[:min_rows, :min_cols]
+            source_lon = source_lon[:min_rows, :min_cols]
+        
+        source_points = np.column_stack((source_lat.reshape(-1), source_lon.reshape(-1)))
+        source_values = source_mask.reshape(-1)
+        target_points = np.column_stack((target_lat.reshape(-1), target_lon.reshape(-1)))
+        
+        try:
+            interpolated = griddata(
+                source_points,
+                source_values,
+                target_points,
+                method='nearest',
+                fill_value=0.0,
+            )
+        except Exception as exc:
+            print(f"Failed to interpolate reference mask for dataset {dataset}: {exc}")
+            return None
+        
+        interpolated = interpolated.reshape(target_lon.shape)
+        interpolated = np.clip(interpolated, 0.0, 1.0)
+        
+        return interpolated
     
     def _process_impl(self, data: DataContainer, config: Dict[str, Any]) -> DataContainer:
         """
@@ -288,6 +440,13 @@ class ROIProcessor(BaseDataProcessor):
             'lat_mat': X_cropped,  # X is latitude
             'RGB_enhanced': RGB_enhanced,
         }
+
+        # Interpolate reference road mask when configuration is provided
+        interpolated_road_mask = None
+        if dataset == Dataset.airbus_HSP_Detroit:
+            interpolated_road_mask = self._interpolate_reference_mask(dataset, Y_cropped, X_cropped)
+        if interpolated_road_mask is not None:
+            processed_data['reference_road_mask'] = interpolated_road_mask
         
         metadata = {
             **data.metadata,
@@ -922,22 +1081,17 @@ class PCISegmenter(BaseDataProcessor):
             print("No segment IDs found - using proximity mask method")
             
             # Create proximity mask
-            if HAS_PC_UTILS and hasattr(pc_utils, 'create_proximity_mask'):
-                extended_mask = pc_utils.create_proximity_mask(xy_points_merge, X_cropped, Y_cropped)
-            else:
-                # Fallback: create simple distance-based mask
-                extended_mask = self._create_proximity_mask_fallback(xy_points_merge, X_cropped, Y_cropped)
+            extended_mask = pc_utils.create_proximity_mask(xy_points_merge, X_cropped, Y_cropped)
+
             
             # Apply morphological operators
-            if HAS_PC_UTILS and hasattr(pc_utils, 'morphological_operator'):
-                combine_mask_roads = pc_utils.morphological_operator(
-                    extended_mask, 'dilation', 'square', 1
-                ) * coinciding_mask
-                combine_mask_roads = pc_utils.morphological_operator(
-                    combine_mask_roads, 'closing', 'disk', 3
-                )
-            else:
-                combine_mask_roads = extended_mask * coinciding_mask
+            combine_mask_roads = pc_utils.morphological_operator(
+                extended_mask, 'dilation', 'square', 1
+            ) * coinciding_mask
+
+            combine_mask_roads = pc_utils.morphological_operator(
+                combine_mask_roads, 'closing', 'disk', 3
+            )
             
             # Interpolate PCI values to grid
             if len(points_PCI) > 0 and points_PCI.shape[1] >= 3:
@@ -972,14 +1126,11 @@ class PCISegmenter(BaseDataProcessor):
             npz_filename = os.path.join(repo_root, npz_filename)
             
             # Merge points using Dijkstra
-            if HAS_PC_UTILS and hasattr(pc_utils, 'merge_points_dijkstra'):
-                merge_points_dijkstra, lut = pc_utils.merge_points_dijkstra(
-                    npz_filename, X_cropped, Y_cropped, coinciding_mask,
-                    points_PCI, ROI_seg
-                )
-                classified_roads_mask = merge_points_dijkstra
-            else:
-                raise DataError("merge_points_dijkstra function not available in pc_utils")
+            merge_points_dijkstra, lut = pc_utils.merge_points_dijkstra(
+                npz_filename, X_cropped, Y_cropped, coinciding_mask,
+                points_PCI, ROI_seg
+            )
+            classified_roads_mask = merge_points_dijkstra
         
         # Apply enhancement based on thresholds
         preprocessing_config = config.get('preprocessing', {})
@@ -1348,23 +1499,46 @@ class DataPreprocessor(BaseDataProcessor):
         
         # Segment ID filename
         strBoundingFilename = f"boudningbox_list_labeled_image_source_{enum_data_source}.h5"
+        repo_root = self._get_repo_root()
+        strBoundingFilename = os.path.join(repo_root, strBoundingFilename)
         
-        if segID_PCI_LUT is not None:
+        # Require segID_PCI_LUT to continue
+        if segID_PCI_LUT is None:
+            print(f"Warning: segID_PCI_LUT is None, cannot process segments")
+            return
+        
+        # Check if bounding box file exists and load it, otherwise process and save
+        if os.path.exists(strBoundingFilename):
+            # Load existing bounding box list
+            print(f"Loading existing bounding box list from: {strBoundingFilename}")
+            with h5py.File(strBoundingFilename, "r") as f:
+                boudningbox_list_labeled_image = pickle.loads(bytes(f[strBoundingFilename][()]))
+            
+            # Still need to process the mask for replaced_mask
+            mask_null_fill_value = preprocessing_config.get("mask_null_fill_value", 0)
+            key_to_int_map = {int(key): int(segID_PCI_LUT[key]) for key in segID_PCI_LUT.keys()}
+            key_to_int_map[0] = 0
+            cropped_segment_mask = segment_mask[cropped_rect[1]:cropped_rect[3],cropped_rect[0]:cropped_rect[2]]
+            filled_with = np.nan_to_num(cropped_segment_mask, nan=mask_null_fill_value)
+            replaced_mask = np.vectorize(key_to_int_map.get)(filled_with.astype('int'))
+        else:
+            # Process and save bounding box list
             mask_null_fill_value = preprocessing_config.get("mask_null_fill_value", 0)
             
             # Create mapping from keys to unique integers
             unique_key_map = {key: idx for idx, key in enumerate(segID_PCI_LUT.keys()) if not isinstance(key, int)}
             key_to_int_map = {int(key): int(segID_PCI_LUT[key]) for key in segID_PCI_LUT.keys()}
-            
-            # Convert dictionary to numpy array
-            numerical_segID_PCI_LUT = np.array([(int(key), value) for key, value in segID_PCI_LUT.items()])
-            
-            filled_with = np.nan_to_num(segment_mask, nan=mask_null_fill_value)
+            key_to_int_map[0] = 0
+                        
+            # Crop segment mask to ROI
+            cropped_segment_mask = segment_mask[cropped_rect[1]:cropped_rect[3],cropped_rect[0]:cropped_rect[2]]            
+            filled_with = np.nan_to_num(cropped_segment_mask, nan=mask_null_fill_value)
             
             # Process labeled image
             if HAS_PC_UTILS and hasattr(pc_utils, 'process_labeled_image'):
+                print(f"Processing labeled image and saving to: {strBoundingFilename}")
                 boudningbox_list_labeled_image = pc_utils.process_labeled_image(
-                    cropped_msp_img, segment_mask, segID_PCI_LUT, dilation_radius=1
+                    cropped_msp_img, cropped_segment_mask, segID_PCI_LUT, dilation_radius=1
                 )
             else:
                 print("Warning: process_labeled_image not available, skipping")
@@ -1372,23 +1546,10 @@ class DataPreprocessor(BaseDataProcessor):
             
             # Replace mask values using lookup table
             replaced_mask = np.vectorize(key_to_int_map.get)(filled_with.astype('int'))
-            segment_mask = np.where(replaced_mask == None, mask_null_fill_value, replaced_mask).astype('int')
             
             # Save bounding box list
-            repo_root = self._get_repo_root()
-            strBoundingFilename = os.path.join(repo_root, strBoundingFilename)
             with h5py.File(strBoundingFilename, "w") as f:
                 f.create_dataset(strBoundingFilename, data=np.void(pickle.dumps(boudningbox_list_labeled_image)))
-        else:
-            # Load existing bounding box list
-            repo_root = self._get_repo_root()
-            strBoundingFilename = os.path.join(repo_root, strBoundingFilename)
-            if os.path.exists(strBoundingFilename):
-                with h5py.File(strBoundingFilename, "r") as f:
-                    boudningbox_list_labeled_image = pickle.loads(bytes(f[strBoundingFilename][()]))
-            else:
-                print(f"Warning: Bounding box file not found: {strBoundingFilename}")
-                return
         
         # Analyze pixel value ranges (if function available)
         # TODO: Import analyze_pixel_value_ranges if available
@@ -1397,8 +1558,8 @@ class DataPreprocessor(BaseDataProcessor):
         # TODO: Import get_spectral_bands if available
         
         # Create binary segment mask
-        binary_seg_mask = (segment_mask > 0) * 1
-        road_hys_filter = np.reshape(binary_seg_mask, list(segment_mask.shape) + [1])
+        binary_seg_mask = (replaced_mask > 0) * 1
+        road_hys_filter = np.reshape(binary_seg_mask, list(replaced_mask.shape) + [1])
         
         # Get roads in general
         num_of_channels = cropped_msp_img.shape[-1]
@@ -1410,14 +1571,14 @@ class DataPreprocessor(BaseDataProcessor):
         
         # Get only labeled roads
         labeled_road_mask = np.ones(binary_seg_mask.shape)
-        labeled_road_mask[np.isnan(segment_mask)] = 0
+        labeled_road_mask[np.isnan(replaced_mask)] = 0
         labeled_road_mask = np.reshape(labeled_road_mask * binary_seg_mask, list(labeled_road_mask.shape) + [1])
         hys_labeled_roads = np.repeat(labeled_road_mask, num_of_channels, -1) * cropped_msp_img
         NN_labeled_inputs = pp.crop_image_to_segments(config, hys_labeled_roads, image_dim=num_of_channels)
         NN_labeled_inputs[np.isnan(NN_labeled_inputs)] = 0
         
         # Create true labels
-        true_labels_full_image = np.reshape(segment_mask, list(segment_mask.shape) + [1]) * labeled_road_mask
+        true_labels_full_image = np.reshape(replaced_mask, list(replaced_mask.shape) + [1]) * labeled_road_mask
         true_labels_full_image[np.isnan(true_labels_full_image)] = 0
         true_labels = pp.crop_image_to_segments(config, true_labels_full_image, image_dim=1)
         
@@ -1439,31 +1600,30 @@ class DataPreprocessor(BaseDataProcessor):
         
         # Get crop size from config
         cnn_config = config.get('cnn_model', {})
-        crop_size = cnn_config.get('input_shape', [64, 64, 12])[0]  # Assume symmetric
+        crop_size = eval(cnn_config.get('input_shape', '[64, 64, 12]'))[0]  # Assume symmetric
         
         # Normalize masks
-        normalized_masks = []
-        normalized_masks_labels = []
+        cnn_masks = []
+        cnn_masks_labels = []
         
         for i in range(len(boudningbox_list_labeled_image)):
             # Replace nans with zeros
             nan_idx = np.isnan(boudningbox_list_labeled_image[i]['mask'])
             boudningbox_list_labeled_image[i]['mask'][nan_idx] = 0
-            
-            normalized_masks.append(
-                pp.normalize_mask(boudningbox_list_labeled_image[i]['mask'], crop_size)
-            )
-            
-            label_mat = np.zeros(normalized_masks[i].shape[0:2])
-            label_mat[normalized_masks[i][:, :, 0] != 0] = boudningbox_list_labeled_image[i]['label']
-            normalized_masks_labels.append(label_mat.reshape(list(label_mat.shape) + [1]))
+
+            cnn_masks.append(
+                pp.reshape_into_cnn_input(boudningbox_list_labeled_image[i]['mask'], crop_size)
+                )
+            label_mat = np.zeros(cnn_masks[i].shape[0:2])
+            label_mat[cnn_masks[i][:, :, 0] != 0] = boudningbox_list_labeled_image[i]['label']
+            cnn_masks_labels.append(label_mat.reshape(list(label_mat.shape) + [1]))
         
-        normalized_masks_labels = np.asarray(normalized_masks_labels)
-        normalized_masks = np.asarray(normalized_masks)
+        cnn_masks_labels = np.asarray(cnn_masks_labels)
+        cnn_masks = np.asarray(cnn_masks)
         
         # Save segment data
-        pp.save_cropped_segments_to_h5(normalized_masks, output_path / f"BoudingBoxList{formatted_string}.h5")
-        pp.save_cropped_segments_to_h5(normalized_masks_labels, output_path / f"BoudingBoxLabel{formatted_string}.h5")
+        pp.save_cropped_segments_to_h5(cnn_masks, output_path / f"BoudingBoxList{formatted_string}.h5")
+        pp.save_cropped_segments_to_h5(cnn_masks_labels, output_path / f"BoudingBoxLabel{formatted_string}.h5")
         
         # Save old format data
         pp.save_cropped_segments_to_h5(fin_NN_inputs, output_path / f"All_Road_{formatted_string}.h5")
